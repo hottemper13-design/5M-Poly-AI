@@ -1,0 +1,14 @@
+__pycache__/
+*.csv
+*.log
+app_port_5m.txt
+settings_5m.json
+settings_5m.json.tmp
+calibration_5m.json
+.app_storage_5m/
+.app_window_5m/
+.build/
+btc5_call_bot_previous.py
+btc5_call_bot_github.py
+btc5_call_bot_github.py.part
+*.exe
