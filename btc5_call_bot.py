@@ -108,11 +108,15 @@ SETTLE_AVG_SEC = 60                # BRTI averaging window at the end of a round
 SLUG_PREFIX = "cpc-btc-updown-5m"  # slug = f"{SLUG_PREFIX}-{YYYY-MM-DD}-{HHMM}z"
 SLUG_SEARCH_TOKEN = "btc-updown-5m"
 PM_POLL_SEC = 1.0                  # order-book poll interval
-PTB_REFRESH_SEC = 5.0              # re-read market metadata until official PTB appears
+PTB_REFRESH_SEC = 10.0             # re-read market metadata until official PTB appears
 REQUIRE_OFFICIAL_PTB = True        # if False, BRTI print at interval_start is accepted
 ORACLE_ASSET = "crypto:btc"
-ORACLE_POLL_SEC = 1.0
-ORACLE_STALE_SEC = 6.0             # BRTI considered stale beyond this age
+ORACLE_POLL_SEC = 3.0              # each poll returns the last 120 one-second prints, so nothing is lost
+ORACLE_STALE_SEC = 10.0            # BRTI considered stale beyond this age
+BOOK_RETRY_SEC = 3.0               # a new market's book isn't served for ~90s after open: retry this often
+MARKET_SEARCH_SEC = 30.0           # minimum gap between full market-list searches
+RATE_LIMIT_BACKOFF_SEC = 15.0      # first pause after Polymarket rate-limits us (doubles, max 120s)
+PM_POLL_MAX_SEC = 2.0              # poll interval ceiling when we keep getting rate-limited
 
 # --- Exchange feeds ----------------------------------------------------------
 COINBASE_WS = "wss://ws-feed.exchange.coinbase.com"
@@ -201,7 +205,7 @@ LOG_EVERY_SKIP = False             # True = one CSV row per skipped second (larg
 
 # --- App, dashboard and updates ----------------------------------------------
 APP_NAME = "5M Poly AI"
-VERSION = "v1"                     # must match version.txt in the GitHub repo
+VERSION = "v2"                     # must match version.txt in the GitHub repo
 GH_REPO = "hottemper13-design/5M-Poly-AI"
 GH_BRANCH = "main"
 GH_CHECK_SEC = 30                  # how often to look for a new version
@@ -353,6 +357,24 @@ def deep_find(obj: Any, keys: Tuple[str, ...]) -> Any:
         elif isinstance(cur, list):
             queue.extend(cur)
     return None
+
+
+def is_rate_limit(e: BaseException) -> bool:
+    """Polymarket answers too many requests with HTTP 429 or a Cloudflare 1015 'rate limited' page."""
+    if type(e).__name__ == "RateLimitError" or getattr(e, "status_code", None) == 429:
+        return True
+    txt = str(e)[:6000].lower()
+    return "error 1015" in txt or "rate limited" in txt or "you are being rate limited" in txt
+
+
+def short_err(e: BaseException) -> str:
+    if is_rate_limit(e):
+        return "rate limited by Polymarket (Cloudflare 1015/429)"
+    txt = " ".join(str(e).split())
+    if txt.lower().startswith("<!doctype") or "<html" in txt[:200].lower():
+        code = getattr(e, "status_code", "")
+        return f"HTML error page from Polymarket {code}".strip()
+    return f"{type(e).__name__}: {txt[:200]}"
 
 
 def norm_cdf(z: float) -> float:
@@ -971,6 +993,8 @@ class Window:
     settle_samples: Dict[int, float] = field(default_factory=dict)
     last_status: float = 0.0
     closed: bool = False
+    book_retry_at: float = 0.0
+    book_seen: bool = False
 
 
 # =============================================================================
@@ -1002,6 +1026,13 @@ class Bot:
         self.restart_requested = False
         self.started = time.time()
         self.ui_port: Optional[int] = None
+        self.pm_backoff_until = 0.0
+        self.pm_backoff = RATE_LIMIT_BACKOFF_SEC
+        self.pm_blocks = 0
+        self.pm_blocks_day = 0
+        self.pm_last_block = 0.0
+        self.poll_sec = PM_POLL_SEC
+        self.last_search = 0.0
         self.gh: Dict[str, Any] = {"state": "checking", "remote": None, "ready": None, "err": None,
                                    "checked": 0.0, "sha": None}
         self._restore_day_state()
@@ -1036,6 +1067,7 @@ class Bot:
         d = datetime.now().date()
         if d != self.day:
             self.day, self.day_pnl, self.breaker_tripped = d, 0.0, False
+            self.pm_blocks_day = 0
             out(f"{C_CYAN}New trading day - daily PnL reset.{C_RESET}")
 
     # -- startup ----------------------------------------------------------------
@@ -1105,6 +1137,9 @@ class Bot:
     async def oracle_loop(self) -> None:
         backoff = ORACLE_POLL_SEC
         while not self.stop.is_set():
+            if self.pm_paused():
+                await asyncio.sleep(1.0)
+                continue
             try:
                 now = int(time.time())
                 resp = await self.client.get("/v1/asset-prices/history", query={
@@ -1124,8 +1159,12 @@ class Bot:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                log.info("BRTI poll failed: %s", e)
-                backoff = min(10.0, backoff * 2)
+                if is_rate_limit(e):
+                    self.pm_limited("BRTI prices")
+                    backoff = ORACLE_POLL_SEC
+                else:
+                    log.info("BRTI poll failed: %s", short_err(e))
+                    backoff = min(15.0, backoff * 2)
             await asyncio.sleep(backoff)
 
     # -- per-second sampler ------------------------------------------------------
@@ -1139,6 +1178,31 @@ class Bot:
                 last_warn = time.time()
                 log.warning("PC clock is %.2fs off exchange time (compensating). Sync Windows time: "
                             "Settings > Time & language > Sync now.", -self.eng.clock_offset)
+
+    # -- Polymarket request budget ----------------------------------------------------
+    def pm_paused(self) -> bool:
+        return time.time() < self.pm_backoff_until
+
+    def pm_ok(self) -> None:
+        """A request went through: ease the backoff and, after 10 quiet minutes, speed polling back up."""
+        self.pm_backoff = RATE_LIMIT_BACKOFF_SEC
+        if self.poll_sec > PM_POLL_SEC and time.time() - self.pm_last_block > 600:
+            self.poll_sec = max(PM_POLL_SEC, round(self.poll_sec - 0.25, 2))
+            self.pm_last_block = time.time() - 300   # next step down in 5 more quiet minutes
+            log.info("poll interval eased to %.2fs", self.poll_sec)
+
+    def pm_limited(self, where: str) -> None:
+        now = time.time()
+        if now < self.pm_backoff_until:
+            return
+        self.pm_blocks += 1
+        self.pm_blocks_day += 1
+        self.pm_backoff_until = now + self.pm_backoff
+        self.poll_sec = min(PM_POLL_MAX_SEC, round(self.poll_sec + 0.25, 2))
+        self.pm_last_block = now
+        log.info("rate limited (%s): pausing Polymarket requests %.0fs, poll every %.2fs",
+                 where, self.pm_backoff, self.poll_sec)
+        self.pm_backoff = min(120.0, self.pm_backoff * 2)
 
     # -- market discovery ----------------------------------------------------------
     def slug_for(self, ts: int) -> str:
@@ -1158,8 +1222,14 @@ class Bot:
             except NotFoundError:
                 continue
             except Exception as e:
-                log.info("retrieve_by_slug(%s): %s", slug, e)
-        # Fallback: search active markets and match on the interval.
+                if is_rate_limit(e):
+                    self.pm_limited("market lookup")
+                    return None
+                log.info("retrieve_by_slug(%s): %s", slug, short_err(e))
+        # Fallback: search active markets and match on the interval (not more than every 30s).
+        if time.time() - self.last_search < MARKET_SEARCH_SEC:
+            return None
+        self.last_search = time.time()
         try:
             resp = await self.client.markets.list({"active": True, "closed": False, "limit": 200})
             for mk in (resp or {}).get("markets") or []:
@@ -1174,7 +1244,10 @@ class Bot:
                     w.slug = slug
                     return {"market": mk}
         except Exception as e:
-            log.info("markets.list fallback failed: %s", e)
+            if is_rate_limit(e):
+                self.pm_limited("market search")
+            else:
+                log.info("markets.list fallback failed: %s", short_err(e))
         return None
 
     def apply_meta(self, w: Window, resp: dict) -> None:
@@ -1209,37 +1282,61 @@ class Bot:
                 self.win = Window(start=wstart, end=wstart + WINDOW_SEC)
                 out(f"\n{C_CYAN}=== New window {utc_iso(wstart)} -> {utc_iso(wstart + WINDOW_SEC)} ==={C_RESET}")
             w = self.win
-            try:
-                if w.slug is None:
-                    resp = await self.find_market(w)
-                    if resp:
-                        self.apply_meta(w, resp)
-                        out(f"Market: {w.slug}")
-                    else:
-                        w.skips["market not found"] += 1
-                elif w.ptb_source != "official" and time.time() - w.last_meta >= PTB_REFRESH_SEC:
-                    resp = await self.client.markets.retrieve_by_slug(w.slug)
-                    self.apply_meta(w, resp)
-                if w.slug:
-                    w.book = parse_book(await self.client.markets.book(w.slug))
-                    ym = w.book.yes_mid()
-                    if ym is not None:
-                        w.yes_mid_hist.append((time.time(), ym))
-            except NotFoundError:
-                log.info("%s not found (round transition?)", w.slug)
-                w.slug, w.book = None, Book()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                log.info("Polymarket poll error: %s", e)
+            if self.pm_paused():
                 w.book = Book()
+            else:
+                try:
+                    if w.slug is None:
+                        resp = await self.find_market(w)
+                        if resp:
+                            self.apply_meta(w, resp)
+                            self.pm_ok()
+                            out(f"Market: {w.slug}")
+                    elif w.ptb_source != "official" and time.time() - w.last_meta >= PTB_REFRESH_SEC:
+                        w.last_meta = time.time()
+                        resp = await self.client.markets.retrieve_by_slug(w.slug)
+                        self.apply_meta(w, resp)
+                        self.pm_ok()
+                except NotFoundError:
+                    w.last_meta = time.time()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    if is_rate_limit(e):
+                        self.pm_limited("market info")
+                    else:
+                        log.info("market info error: %s", short_err(e))
+                if w.slug and not self.pm_paused() and time.time() >= w.book_retry_at:
+                    try:
+                        w.book = parse_book(await self.client.markets.book(w.slug))
+                        self.pm_ok()
+                        if not w.book_seen:
+                            w.book_seen = True
+                            log.info("%s order book open (%.0fs after window start)", w.slug,
+                                     self.eng.now() - w.start)
+                        ym = w.book.yes_mid()
+                        if ym is not None:
+                            w.yes_mid_hist.append((time.time(), ym))
+                    except NotFoundError:
+                        # Polymarket doesn't serve a new market's book for the first ~90s. Keep the market,
+                        # just look again in a few seconds instead of searching for it all over again.
+                        w.book = Book()
+                        w.book_retry_at = time.time() + BOOK_RETRY_SEC
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        w.book = Book()
+                        if is_rate_limit(e):
+                            self.pm_limited("order book")
+                        else:
+                            log.info("order book error: %s", short_err(e))
             try:
                 await self.evaluate(w)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 log.exception("evaluate() error: %s", e)
-            await asyncio.sleep(max(0.05, PM_POLL_SEC - (time.time() - loop_t0)))
+            await asyncio.sleep(max(0.05, self.poll_sec - (time.time() - loop_t0)))
 
     # -- model -----------------------------------------------------------------------
     def settle_distribution(self, w: Window, now: float, spot: float, sigma1: float) -> Tuple[float, float]:
@@ -1315,14 +1412,16 @@ class Bot:
 
         if comp is None:
             reasons.append(f"feeds: {status}")
-        if not w.slug:
+        if self.pm_paused():
+            reasons.append(f"Polymarket rate limit - paused {self.pm_backoff_until - time.time():.0f}s")
+        elif not w.slug:
             reasons.append("no market")
         if w.ptb is None:
             reasons.append("no price to beat")
         elif REQUIRE_OFFICIAL_PTB and w.ptb_source != "official":
             reasons.append(f"PTB not official yet ({w.ptb_source})")
         if not w.book.ok:
-            reasons.append("no order book")
+            reasons.append("order book not open yet" if w.slug and not w.book_seen else "no order book")
         elif w.book.state and w.book.state != "MARKET_STATE_OPEN":
             reasons.append(f"market {w.book.state}")
 
@@ -1445,7 +1544,8 @@ class Bot:
         first = reasons[0] if reasons else ""
         if w.calls:
             verdict = f"CALLED {w.calls[-1].side}"
-        elif first.startswith(("feeds", "no market", "no order book", "no price", "PTB not")):
+        elif first.startswith(("feeds", "no market", "no order book", "order book not open", "no price", "PTB not",
+                               "Polymarket rate limit")):
             verdict = "WAITING FOR DATA"
         elif first.startswith(("chop", "dead-zone", "ATR", "loss-streak")):
             verdict = "NO TRADE"
@@ -1480,6 +1580,8 @@ class Bot:
             "open_trade": self.has_open_trade(),
             "day_pnl": round(self.day_pnl, 2), "breaker": self.breaker_tripped,
             "consec_losses": self.consec_losses,
+            "pm": {"blocks_today": self.pm_blocks_day, "paused_for": max(0.0, round(self.pm_backoff_until - time.time())),
+                   "poll_sec": self.poll_sec},
             "cooldown": self.win is not None and self.win.start < self.cooldown_until_window,
             "session": {"wins": sum(1 for r in done if r["win"]), "losses": sum(1 for r in done if not r["win"]),
                         "pnl": round(sum(r.get("pnl") or 0 for r in done if "not executed" not in r["status"]), 2)},
@@ -1891,6 +1993,9 @@ class Bot:
             deadline = time.time() + 300
             await asyncio.sleep(5)
             while time.time() < deadline and payout_yes is None and settle_px is None:
+                if self.pm_paused():
+                    await asyncio.sleep(5)
+                    continue
                 try:
                     r = await self.client.markets.settlement(w.slug)
                     v = to_float((r or {}).get("settlement"))
@@ -2312,7 +2417,9 @@ function render(){
   $('wl').textContent=s.session.wins+' / '+s.session.losses;$('sesPnl').textContent=money(s.session.pnl);
   $('streak').textContent=s.consec_losses;
   const g=[];if(s.breaker)g.push('Daily loss limit hit - no orders today.');if(s.cooldown)g.push('Loss-streak cooldown active.');
-  if(s.open_trade)g.push('Live trade open.');if(Math.abs(s.clock_offset)>1)g.push('PC clock off by '+(-s.clock_offset).toFixed(1)+'s (compensated).');
+  if(s.open_trade)g.push('Live trade open.');
+  if(s.pm&&s.pm.paused_for>0)g.push('Polymarket rate limit: paused '+s.pm.paused_for+'s.');
+  if(s.pm&&s.pm.blocks_today)g.push('Rate-limit pauses today: '+s.pm.blocks_today+' (polling every '+s.pm.poll_sec+'s).');if(Math.abs(s.clock_offset)>1)g.push('PC clock off by '+(-s.clock_offset).toFixed(1)+'s (compensated).');
   $('guards').textContent=g.join('  ')||('Calls need +'+(s.settings.MIN_EDGE*100).toFixed(0)+'pp edge held '+s.settings.PERSIST_SECONDS+'s, $'+s.settings.PRICE_MIN.toFixed(2)+'-$'+s.settings.PRICE_MAX.toFixed(2)+', '+tau(s.settings.TAU_MAX)+' to '+tau(s.settings.TAU_MIN)+' left.');
   $('feeds').innerHTML=(L.feeds||[]).map(f=>`<span class="feed ${f.healthy?'ok':'bad'}" title="${f.age==null?'':f.age+'s since last message'}">${f.name} <span class="num">${f2(f.mid)}</span></span>`).join('');
   $('basis').textContent='Composite '+f2(L.composite)+'  |  basis to BRTI '+(L.basis>=0?'+':'')+(L.basis||0).toFixed(2)+' ('+(L.basis_src||'-')+')  |  BRTI feed '+(L.brti_age==null?'waiting':L.brti_age+'s old')+'  |  1m ATR $'+(L.atr||0)+'  |  '+(L.feed_status||'');
