@@ -6,7 +6,8 @@ It streams Coinbase, Kraken, Bitstamp and Binance.US, lines the price up with th
 of edge over the ask plus fee held for 4 seconds, a $0.30-$0.82 price, no chop, enough liquidity, and no 3-loss streak.
 
 - **CALL_ONLY** (default): shows calls with entry, model win %, edge, take-profit, stop and hold-or-exit plan.
-- **LIVE_TRADE**: also places maker limit orders. $1.00 max risk per trade, stops for the day at -$10.00.
+- **LIVE_TRADE**: trades like paper. It buys each call at the call price or better (or skips it if that price is gone)
+  and holds to the end. $1.00 per trade unless the Poly AI app sets another amount; stops for the day at -$10.00.
 
 Everything is logged to `calls_5m.csv`.
 
@@ -70,7 +71,5 @@ py btc5_call_bot.py --fit-calibration   # builds calibration_5m.json from 30+ se
 
 ## Before trusting LIVE_TRADE
 
-The API docs don't say how prices are written for buying the NO side. The bot assumes the YES-side equivalent
-(buying NO at $0.40 sends $0.60); that's the `SHORT_PRICE_IS_LONG_EQUIVALENT` setting. The first DOWN order of each
-session is previewed first and the exchange's answer is written to `btc5_call_bot.log`. Check it after your first
-DOWN trade.
+Polymarket's order docs say the price is always the YES price, so buying NO at $0.40 sends $0.60. No real order has
+been placed with this version yet: start small and compare your first UP and DOWN trades with your Polymarket account.

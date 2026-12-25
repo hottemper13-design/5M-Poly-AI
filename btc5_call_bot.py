@@ -30,8 +30,8 @@ What it does every second
      log-odds by momentum, Coinbase taker flow, Binance.US lead-lag and
      Polymarket book imbalance, then applies the calibration map.
   5. Runs every no-trade filter.  Emits CALL UP / CALL DOWN only when all pass
-     and the edge has persisted.  In LIVE_TRADE it places a maker limit order,
-     a maker take-profit, and a monitored stop / early exit.
+     and the edge has persisted.  In LIVE_TRADE it buys at the call price
+    or better (or not at all) and holds to the end, the same as paper.
   6. Logs windows, skip reasons, calls and settlements to calls_5m.csv.
 
 Windows startup (PowerShell)
@@ -155,6 +155,7 @@ LEADLAG_MIN_BREAK_USD = 2.0
 
 # --- Fees (Polymarket US: fee = theta * C * p * (1 - p)) ------------------------
 TAKER_THETA = 0.0695               # API taker coefficient from the fee schedule
+REAL_FEE_THETA = 0.11              # fee Polymarket US charges on these markets (sizing and P&L)
 MAKER_THETA = 0.0                  # maker tier 1: no fee, no rebate
 PRICE_TICK = 0.01
 
@@ -189,12 +190,15 @@ EXIT_Z = 0.5                       # cushion below which an early exit is recomm
 # --- Live trading risk -------------------------------------------------------
 MAX_RISK_PER_TRADE = 1.00          # dollars at risk (full premium) per trade
 DAILY_LOSS_LIMIT = -10.00          # circuit breaker on realised PnL for the day
+LIVE_COPIES_PAPER = True           # live buys at the call price (or not at all) and holds to the end,
+                                   # like paper. False = old maker entry, take-profit and stop
 ENTRY_TTL_SEC = 10                 # cancel an unfilled maker entry after this long
 ORDER_POLL_SEC = 1.0
 # How the API reads `price` on BUY_SHORT / SELL_SHORT orders.
 #   True  -> price is quoted on the YES (long) scale: buying NO at 0.40 sends 0.60
 #   False -> price is quoted on the NO instrument itself: buying NO at 0.40 sends 0.40
-# The docs do not state this explicitly.  The first short order of every session
+# Polymarket US docs (Orders API overview): price.value is always the YES price.
+# The first short order of every session
 # is sent to /v1/order/preview first and the echoed price is logged so you can
 # confirm.  Verify before trusting DOWN trades in LIVE_TRADE.
 SHORT_PRICE_IS_LONG_EQUIVALENT = True
@@ -205,7 +209,7 @@ LOG_EVERY_SKIP = False             # True = one CSV row per skipped second (larg
 
 # --- App, dashboard and updates ----------------------------------------------
 APP_NAME = "5M Poly AI"
-VERSION = "v2"                     # must match version.txt in the GitHub repo
+VERSION = "v3"                     # must match version.txt in the GitHub repo
 GH_REPO = "hottemper13-design/5M-Poly-AI"
 GH_BRANCH = "main"
 GH_CHECK_SEC = 30                  # how often to look for a new version
@@ -408,6 +412,11 @@ def fee_per_contract(p: float, theta: float) -> float:
 def fee_total(p: float, qty: float, theta: float) -> float:
     exact = Decimal(str(theta * qty * p * (1.0 - p)))
     return float(exact.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+
+
+def trade_qty(ask: float) -> float:
+    """Contracts the trade amount buys at the ask, fee included, in Polymarket's 0.01 steps."""
+    return int(MAX_RISK_PER_TRADE / (ask + fee_per_contract(ask, REAL_FEE_THETA)) * 100) / 100
 
 
 def round_tick(p: float, up: bool = False) -> float:
@@ -1045,7 +1054,7 @@ class Bot:
         today = datetime.now().date()
         try:
             with open(CSV_PATH, "r", encoding="utf-8") as f:
-                rows = [r for r in csv.DictReader(f) if r.get("event") == "SETTLE" and r.get("mode") == self.mode]
+                rows = [r for r in csv.DictReader(f) if r.get("event") == "SETTLE"]
         except Exception:
             return
         for r in rows:
@@ -1056,7 +1065,7 @@ class Bot:
             win = r.get("win")
             if win in ("1", "0"):
                 self.consec_losses = 0 if win == "1" else self.consec_losses + 1
-            if ts.astimezone().date() == today:
+            if ts.astimezone().date() == today and r.get("mode") == self.mode:
                 self.day_pnl += to_float(r.get("pnl")) or 0.0
         if self.consec_losses >= MAX_CONSEC_LOSSES:
             self.consec_losses = 0  # cooldown does not survive a restart; streak resets
@@ -1638,6 +1647,11 @@ class Bot:
                 payload = self.state()
             elif path == "/favicon.ico":
                 ctype, payload = "image/svg+xml", FAVICON_SVG.encode("utf-8")
+            elif method == "POST" and not re.match(r"https?://(127\.0\.0\.1|localhost)(:\d+)?$",
+                                                   headers.get("origin", "http://localhost")):
+                code, payload = 403, {"ok": False, "msg": "Requests from other websites are refused."}
+            elif path == "/api/stake" and method == "POST":
+                payload = self.set_stake(json.loads(body or b"{}"))
             elif path == "/api/debug":
                 payload = {"ok": True, "app": APP_NAME, "version": VERSION}
             elif path == "/api/update" and method == "POST":
@@ -1683,6 +1697,21 @@ class Bot:
         save_setting("MODE", mode)
         self.request_restart(f"switching to {mode}")
         return {"ok": True, "msg": f"Switching to {mode}, restarting..."}
+
+    def set_stake(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Amount per trade and daily loss stop, sent by the Poly AI app so live matches paper."""
+        global MAX_RISK_PER_TRADE, DAILY_LOSS_LIMIT
+        stake, loss = to_float(req.get("stake")), to_float(req.get("daily_loss"))
+        if stake is None or loss is None or not 1 <= stake <= 100_000 or not 1 <= loss <= 1_000_000:
+            return {"ok": False, "msg": "Amount or daily loss stop is out of range."}
+        raises = stake > MAX_RISK_PER_TRADE or -loss < DAILY_LOSS_LIMIT
+        if self.mode == "LIVE_TRADE" and raises and req.get("confirm") != "LIVE":
+            return {"ok": False, "msg": "Live trading is on: raising the amount needs a confirmation."}
+        save_setting("MAX_RISK_PER_TRADE", stake)
+        save_setting("DAILY_LOSS_LIMIT", -loss)
+        MAX_RISK_PER_TRADE, DAILY_LOSS_LIMIT = stake, -loss
+        out(f"{C_CYAN}Trade amount ${stake:,.2f}, daily loss stop ${loss:,.2f}.{C_RESET}")
+        return {"ok": True, "msg": f"5M amount set to ${stake:,.2f} per trade."}
 
     def request_restart(self, why: str) -> None:
         out(f"{C_CYAN}Restarting: {why}{C_RESET}")
@@ -1763,8 +1792,7 @@ class Bot:
         entry = s["ask"]
         p_side = s["p"]
         tp, sl, plan = self.exit_plan(side, entry, p_side, m, spot, w, tau)
-        cost = entry + fee_per_contract(entry, TAKER_THETA)
-        qty = max(0, math.floor(MAX_RISK_PER_TRADE / cost))
+        qty = trade_qty(entry)
         pos = Position(call_id=uuid.uuid4().hex[:10], side=side, entry=entry, p_model=p_side, qty=qty,
                        tp=tp, sl=sl, placed_at=time.time())
         w.calls.append(pos)
@@ -1774,7 +1802,7 @@ class Bot:
               f"bids {', '.join(f'{p:.2f}x{q:.0f}' for p, q in s['bids3']) or '-'} | "
               f"spread {(s['ask'] - s['bid']) * 100:.0f}c | PM imbalance {m['book_imb']:+.2f}")
         print(f"\n{colour}{C_BOLD}{bar}\n  CALL {side}   {w.slug}\n{bar}{C_RESET}")
-        print(f"  Entry ask       : ${entry:.2f}   (qty {qty} for ${MAX_RISK_PER_TRADE:.2f} risk)")
+        print(f"  Entry ask       : ${entry:.2f}   (qty {qty:g} for ${MAX_RISK_PER_TRADE:.2f} risk)")
         print(f"  Model win       : {p_side * 100:.1f}%   (raw {m['p_raw'] * 100 if side == 'UP' else (1 - m['p_raw']) * 100:.1f}%, "
               f"distance-only {m['p_dist'] * 100 if side == 'UP' else (1 - m['p_dist']) * 100:.1f}%)")
         print(f"  Market implied  : {s['implied'] * 100:.1f}%   (ask + {s['fee'] * 100:.2f}c taker fee)")
@@ -1806,7 +1834,7 @@ class Bot:
             if self.breaker_tripped or self.day_pnl <= DAILY_LOSS_LIMIT:
                 self.breaker_tripped = True
                 out(f"{C_RED}Circuit breaker active (day PnL {self.day_pnl:+.2f}) - not executing.{C_RESET}")
-            elif qty < 1:
+            elif qty < 0.01:
                 out(f"{C_YELLOW}Price too high for ${MAX_RISK_PER_TRADE:.2f} risk - not executing.{C_RESET}")
             else:
                 pos.live = True
@@ -1827,6 +1855,9 @@ class Bot:
         return 1.0 - px if side == "DOWN" and SHORT_PRICE_IS_LONG_EQUIVALENT else px
 
     async def place_entry(self, w: Window, pos: Position, s: dict) -> None:
+        if LIVE_COPIES_PAPER:
+            await self.place_entry_now(w, pos)
+            return
         bid, ask = s["bid"], s["ask"]
         px = round_tick(bid + PRICE_TICK) if bid is not None else round_tick(ask - PRICE_TICK)
         if px >= ask:
@@ -1854,6 +1885,33 @@ class Bot:
             pos.live = False
             out(f"{C_RED}LIVE: entry order rejected: {e}{C_RESET}")
             log.warning("entry rejected: %s params=%s", e, params)
+
+    async def place_entry_now(self, w: Window, pos: Position) -> None:
+        """Buy at the call price or better, right now; whatever can't fill is cancelled (IOC)."""
+        intent = "ORDER_INTENT_BUY_LONG" if pos.side == "UP" else "ORDER_INTENT_BUY_SHORT"
+        params = {"marketSlug": w.slug, "intent": intent, "type": "ORDER_TYPE_LIMIT",
+                  "price": self.api_price(pos.side, pos.entry), "quantity": pos.qty,
+                  "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+                  "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC"}
+        try:
+            resp = await self.client.orders.create(params)
+            pos.entry_order_id = (resp or {}).get("id")
+            pos.placed_at = time.time()
+            out(f"{C_CYAN}LIVE: buy {pos.side} {pos.qty:g} @ {pos.entry:.2f} or better "
+                f"(order {pos.entry_order_id}){C_RESET}")
+            log.info("entry order %s %s", pos.entry_order_id, params)
+        except Exception as e:
+            pos.live = False
+            out(f"{C_RED}LIVE: entry order rejected: {e}{C_RESET}")
+            log.warning("entry rejected: %s params=%s", e, params)
+
+    def fill_price(self, pos: Position, raw: Optional[float]) -> float:
+        """Average fill as a price for our side. avgPx isn't documented for NO orders, so accept
+        whichever reading fits a buy that can never cost more than its limit."""
+        if raw is None or pos.side == "UP":
+            return raw if raw is not None else pos.entry
+        ok = [p for p in (1.0 - raw, raw) if p <= pos.entry + 0.0051]
+        return min(ok, key=lambda p: pos.entry - p) if ok else pos.entry
 
     async def refresh_order(self, order_id: str) -> Optional[dict]:
         try:
@@ -1918,7 +1976,7 @@ class Bot:
                 col = C_GREEN if advice == "HOLD" else C_RED if advice == "EXIT" else C_YELLOW
                 out(f"{col}  [{pos.side} {pos.call_id}] T-{fmt_tau(tau)} {advice}: cushion {z_side:+.1f} sd, "
                       f"bid {bid if bid is not None else float('nan'):.2f}{C_RESET}")
-                if advice == "EXIT" and pos.live and bid is not None and pos.filled_qty > pos.exit_qty:
+                if advice == "EXIT" and not LIVE_COPIES_PAPER and pos.live and bid is not None and pos.filled_qty > pos.exit_qty:
                     await self.sell_now(w, pos, bid, "early exit (cushion gone)")
         if not pos.live:
             return
@@ -1929,8 +1987,8 @@ class Bot:
                 q = to_float(o.get("cumQuantity")) or 0.0
                 if q > pos.filled_qty:
                     pos.filled_qty = q
-                    pos.avg_entry = self.side_px_from_api(pos.side, to_float(o.get("avgPx"))) or pos.entry
-                    pos.fee_entry = fee_total(pos.avg_entry, q, MAKER_THETA)
+                    pos.avg_entry = self.fill_price(pos, to_float(o.get("avgPx")))
+                    pos.fee_entry = fee_total(pos.avg_entry, q, REAL_FEE_THETA if LIVE_COPIES_PAPER else MAKER_THETA)
                     out(f"{C_CYAN}LIVE: filled {q:g} @ {pos.avg_entry:.2f}{C_RESET}")
                 state = str(o.get("state", ""))
                 done = state in ("ORDER_STATE_FILLED", "ORDER_STATE_CANCELED", "ORDER_STATE_REJECTED",
@@ -1944,7 +2002,7 @@ class Bot:
                     if pos.filled_qty <= 0:
                         pos.live = False
                         out(f"{C_DIM}LIVE: entry not filled ({state or 'timeout'}).{C_RESET}")
-                    else:
+                    elif not LIVE_COPIES_PAPER:
                         await self.place_tp(w, pos)
         elif pos.tp_order_id and not pos.exited:
             o = await self.refresh_order(pos.tp_order_id)
@@ -1958,7 +2016,7 @@ class Bot:
                     pos.exited = pos.exit_qty >= pos.filled_qty - 1e-9
                     out(f"{C_GREEN}LIVE: take-profit filled {new:g} @ {px:.2f}{C_RESET}")
         # hard stop
-        if pos.entry_done and pos.filled_qty > pos.exit_qty and bid is not None and bid <= pos.sl \
+        if not LIVE_COPIES_PAPER and pos.entry_done and pos.filled_qty > pos.exit_qty and bid is not None and bid <= pos.sl \
                 and not pos.exited:
             await self.sell_now(w, pos, bid, f"stop-loss ({bid:.2f} <= {pos.sl:.2f})")
 
@@ -2034,32 +2092,38 @@ class Bot:
         if not outcome:
             return
         for pos in w.calls:
+            if pos.live and pos.entry_order_id and not pos.entry_done:      # fill never confirmed: ask once more
+                o = await self.refresh_order(pos.entry_order_id)
+                q = to_float((o or {}).get("cumQuantity")) or 0.0
+                if q > pos.filled_qty:
+                    pos.filled_qty, pos.avg_entry = q, self.fill_price(pos, to_float(o.get("avgPx")))
+                    pos.fee_entry = fee_total(pos.avg_entry, q, REAL_FEE_THETA if LIVE_COPIES_PAPER else MAKER_THETA)
+            if pos.live and pos.filled_qty <= 0:
+                pos.live = False                                            # never filled: no real trade
             win = pos.side == outcome
             payout = 1.0 if win else 0.0
             if pos.live and pos.filled_qty > 0:
                 held = pos.filled_qty - pos.exit_qty
                 cost = pos.filled_qty * (pos.avg_entry or pos.entry) + pos.fee_entry
                 pnl = pos.exit_value - pos.exit_fees + held * payout - cost
-            elif pos.live:
-                continue  # never filled: no trade, no PnL
             else:
-                fee = fee_total(pos.entry, pos.qty, TAKER_THETA)
+                fee = fee_total(pos.entry, pos.qty, REAL_FEE_THETA)
                 pnl = pos.qty * (payout - pos.entry) - fee
             pnl = round(pnl, 4)
+            if win:                             # counted for every call, so live and paper pause alike
+                self.consec_losses = 0
+            else:
+                self.consec_losses += 1
+                if self.consec_losses >= MAX_CONSEC_LOSSES:
+                    self.cooldown_until_window = w.end + STREAK_COOLDOWN_WINDOWS * WINDOW_SEC
+                    self.consec_losses = 0
+                    out(f"{C_RED}{MAX_CONSEC_LOSSES} losses in a row - pausing calls for "
+                        f"{STREAK_COOLDOWN_WINDOWS} windows.{C_RESET}")
             if self.mode == "LIVE_TRADE" and not pos.live:
                 pnl_note = "not executed"
             else:
                 pnl_note = ""
                 self.day_pnl += pnl
-                if win:
-                    self.consec_losses = 0
-                else:
-                    self.consec_losses += 1
-                    if self.consec_losses >= MAX_CONSEC_LOSSES:
-                        self.cooldown_until_window = w.end + STREAK_COOLDOWN_WINDOWS * WINDOW_SEC
-                        self.consec_losses = 0
-                        out(f"{C_RED}{MAX_CONSEC_LOSSES} losses in a row - pausing calls for "
-                              f"{STREAK_COOLDOWN_WINDOWS} windows.{C_RESET}")
                 if self.mode == "LIVE_TRADE" and self.day_pnl <= DAILY_LOSS_LIMIT and not self.breaker_tripped:
                     self.breaker_tripped = True
                     out(f"{C_RED}{C_BOLD}DAILY LOSS LIMIT HIT ({self.day_pnl:+.2f}) - trading halted for "
