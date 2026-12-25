@@ -8,6 +8,8 @@ of edge over the ask plus fee held for 4 seconds, a $0.30-$0.82 price, no chop, 
 - **CALL_ONLY** (default): shows calls with entry, model win %, edge, take-profit, stop and hold-or-exit plan.
 - **LIVE_TRADE**: trades like paper. It buys each call at the call price or better (or skips it if that price is gone)
   and holds to the end. $1.00 per trade unless the Poly AI app sets another amount; stops for the day at -$10.00.
+  Live trading needs live prices, which the Poly AI app sends to this bot, so keep that app open. Without them it
+  waits and places nothing.
 
 Everything is logged to `calls_5m.csv`.
 

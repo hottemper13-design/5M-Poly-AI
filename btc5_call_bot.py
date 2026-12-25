@@ -192,6 +192,10 @@ MAX_RISK_PER_TRADE = 1.00          # dollars at risk (full premium) per trade
 DAILY_LOSS_LIMIT = -10.00          # circuit breaker on realised PnL for the day
 LIVE_COPIES_PAPER = True           # live buys at the call price (or not at all) and holds to the end,
                                    # like paper. False = old maker entry, take-profit and stop
+# Live prices, sent by the Poly AI app from Polymarket's order-book stream. The plain web address this bot
+# polls otherwise can return a saved copy up to 30 seconds old, so live trading never uses it.
+FEED_MAX_SILENCE_SEC = 2.5         # app stopped sending: prices are no longer live
+FEED_MAX_AGE_SEC = 5.0             # stream itself went quiet
 ENTRY_TTL_SEC = 10                 # cancel an unfilled maker entry after this long
 ORDER_POLL_SEC = 1.0
 # How the API reads `price` on BUY_SHORT / SELL_SHORT orders.
@@ -209,7 +213,7 @@ LOG_EVERY_SKIP = False             # True = one CSV row per skipped second (larg
 
 # --- App, dashboard and updates ----------------------------------------------
 APP_NAME = "5M Poly AI"
-VERSION = "v3"                     # must match version.txt in the GitHub repo
+VERSION = "v4"                     # must match version.txt in the GitHub repo
 GH_REPO = "hottemper13-design/5M-Poly-AI"
 GH_BRANCH = "main"
 GH_CHECK_SEC = 30                  # how often to look for a new version
@@ -1042,6 +1046,9 @@ class Bot:
         self.pm_last_block = 0.0
         self.poll_sec = PM_POLL_SEC
         self.last_search = 0.0
+        self.feed: Tuple[Optional[str], Optional[Book], float] = (None, None, 0.0)   # market, book, received
+        self.feed_seen = False             # once live prices have come in, never go back to saved copies
+        self.live_off = False              # live switched off while a trade is open: no new orders
         self.gh: Dict[str, Any] = {"state": "checking", "remote": None, "ready": None, "err": None,
                                    "checked": 0.0, "sha": None}
         self._restore_day_state()
@@ -1291,6 +1298,9 @@ class Bot:
                 self.win = Window(start=wstart, end=wstart + WINDOW_SEC)
                 out(f"\n{C_CYAN}=== New window {utc_iso(wstart)} -> {utc_iso(wstart + WINDOW_SEC)} ==={C_RESET}")
             w = self.win
+            if self.live_off and not self.has_open_trade() and not self.restart_requested:
+                self.request_restart("live trading switched off")
+            use_feed = self.feed_seen or self.mode == "LIVE_TRADE"
             if self.pm_paused():
                 w.book = Book()
             else:
@@ -1315,7 +1325,7 @@ class Bot:
                         self.pm_limited("market info")
                     else:
                         log.info("market info error: %s", short_err(e))
-                if w.slug and not self.pm_paused() and time.time() >= w.book_retry_at:
+                if w.slug and not use_feed and not self.pm_paused() and time.time() >= w.book_retry_at:
                     try:
                         w.book = parse_book(await self.client.markets.book(w.slug))
                         self.pm_ok()
@@ -1339,6 +1349,13 @@ class Bot:
                             self.pm_limited("order book")
                         else:
                             log.info("order book error: %s", short_err(e))
+            if use_feed:
+                w.book = self.feed_book(w.slug) or Book()
+                if w.book.ok:
+                    w.book_seen = True
+                    ym = w.book.yes_mid()
+                    if ym is not None:
+                        w.yes_mid_hist.append((time.time(), ym))
             try:
                 await self.evaluate(w)
             except asyncio.CancelledError:
@@ -1429,7 +1446,9 @@ class Bot:
             reasons.append("no price to beat")
         elif REQUIRE_OFFICIAL_PTB and w.ptb_source != "official":
             reasons.append(f"PTB not official yet ({w.ptb_source})")
-        if not w.book.ok:
+        if not w.book.ok and (self.feed_seen or self.mode == "LIVE_TRADE"):
+            reasons.append("waiting for live prices")
+        elif not w.book.ok:
             reasons.append("order book not open yet" if w.slug and not w.book_seen else "no order book")
         elif w.book.state and w.book.state != "MARKET_STATE_OPEN":
             reasons.append(f"market {w.book.state}")
@@ -1529,7 +1548,9 @@ class Bot:
                 return
 
     def has_open_trade(self) -> bool:
-        """True while a live order or live position is working, so an update never restarts mid-trade."""
+        """True while a live order, position or its settlement is pending, so a restart never loses one."""
+        if any(getattr(t, "has_live", False) and not t.done() for t in self.pending_settles):
+            return True
         w = self.win
         if not w:
             return False
@@ -1597,6 +1618,7 @@ class Bot:
             "settings": {"MIN_EDGE": MIN_EDGE, "TAU_MAX": TAU_MAX, "TAU_MIN": TAU_MIN, "PRICE_MIN": PRICE_MIN,
                          "PRICE_MAX": PRICE_MAX, "MAX_RISK_PER_TRADE": MAX_RISK_PER_TRADE,
                          "DAILY_LOSS_LIMIT": DAILY_LOSS_LIMIT, "PERSIST_SECONDS": PERSIST_SECONDS},
+            "feed": self.feed_book(self.win.slug if self.win else None) is not None, "live_off": self.live_off,
             "live": self.ui, "calls": rec[:25], "events": list(EVENTS)[-80:],
         }
 
@@ -1652,6 +1674,8 @@ class Bot:
                 code, payload = 403, {"ok": False, "msg": "Requests from other websites are refused."}
             elif path == "/api/stake" and method == "POST":
                 payload = self.set_stake(json.loads(body or b"{}"))
+            elif path == "/api/book" and method == "POST":
+                payload = self.set_feed(json.loads(body or b"{}"))
             elif path == "/api/debug":
                 payload = {"ok": True, "app": APP_NAME, "version": VERSION}
             elif path == "/api/update" and method == "POST":
@@ -1690,13 +1714,42 @@ class Bot:
                 return {"ok": False, "msg": "Type LIVE to confirm live trading."}
             if not os.environ.get(ENV_KEY) or not os.environ.get(ENV_SECRET):
                 return {"ok": False, "msg": f"Set {ENV_KEY} and {ENV_SECRET} first (see README), then reopen the app."}
+        if self.live_off:
+            if mode == "CALL_ONLY":
+                return {"ok": True, "msg": "Live trading is off. The open trade finishes first."}
+            return {"ok": False, "msg": "Live trading is just switching off. Try again after the open trade settles."}
         if mode == self.mode:
             return {"ok": True, "msg": f"Already in {mode}."}
-        if self.has_open_trade():
-            return {"ok": False, "msg": "A live trade is open - switch modes after it settles."}
+        if self.has_open_trade():                    # switching off must always work, right away
+            self.live_off = True
+            save_setting("MODE", mode)
+            out(f"{C_CYAN}Live trading off: no new orders. The open trade finishes first.{C_RESET}")
+            return {"ok": True, "msg": "Live trading is off. No new orders; the open trade finishes on its own."}
         save_setting("MODE", mode)
         self.request_restart(f"switching to {mode}")
         return {"ok": True, "msg": f"Switching to {mode}, restarting..."}
+
+    def set_feed(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Live order book from the app: market, bids and asks as [price, contracts], and its age in seconds."""
+        slug, age = req.get("slug"), to_float(req.get("age"))
+        if not isinstance(slug, str) or age is None or not 0 <= age < 3600:
+            return {"ok": False, "msg": "bad price update"}
+        bk = parse_book({"bids": req.get("bids"), "asks": req.get("asks"), "state": req.get("state")})
+        bk.ts = time.time() - age
+        self.feed = (slug, bk, time.time())
+        if not self.feed_seen:
+            self.feed_seen = True
+            out(f"{C_CYAN}Live prices connected.{C_RESET}")
+        return {"ok": True}
+
+    def feed_book(self, slug: Optional[str]) -> Optional[Book]:
+        """The live order book for this market, or None if it isn't truly live right now."""
+        f_slug, bk, got = self.feed
+        now = time.time()
+        if bk is None or slug is None or f_slug != slug or now - got > FEED_MAX_SILENCE_SEC \
+                or now - bk.ts > FEED_MAX_AGE_SEC or not bk.ok:
+            return None
+        return bk
 
     def set_stake(self, req: Dict[str, Any]) -> Dict[str, Any]:
         """Amount per trade and daily loss stop, sent by the Poly AI app so live matches paper."""
@@ -1792,6 +1845,8 @@ class Bot:
         entry = s["ask"]
         p_side = s["p"]
         tp, sl, plan = self.exit_plan(side, entry, p_side, m, spot, w, tau)
+        if self.mode == "LIVE_TRADE" and LIVE_COPIES_PAPER:
+            plan = "Hold to the end."
         qty = trade_qty(entry)
         pos = Position(call_id=uuid.uuid4().hex[:10], side=side, entry=entry, p_model=p_side, qty=qty,
                        tp=tp, sl=sl, placed_at=time.time())
@@ -1830,7 +1885,7 @@ class Bot:
                        detail=json.dumps({"mom": round(m["mom"], 3), "flow": round(m["flow"], 3),
                                           "ll": round(m["ll"], 3), "book": round(m["book_imb"], 3),
                                           "sd": round(m["sd"], 2), "ptb_src": w.ptb_source}))
-        if self.mode == "LIVE_TRADE":
+        if self.mode == "LIVE_TRADE" and not self.live_off:
             if self.breaker_tripped or self.day_pnl <= DAILY_LOSS_LIMIT:
                 self.breaker_tripped = True
                 out(f"{C_RED}Circuit breaker active (day PnL {self.day_pnl:+.2f}) - not executing.{C_RESET}")
@@ -2040,7 +2095,9 @@ class Bot:
         w.closed = True
         reason = w.skips.most_common(1)[0][0] if w.skips else ""
         detail = json.dumps(dict(w.skips.most_common(6)))
-        self.pending_settles.append(asyncio.create_task(self.settle_window(w, reason, detail)))
+        task = asyncio.create_task(self.settle_window(w, reason, detail))
+        task.has_live = any(p.live for p in w.calls)
+        self.pending_settles.append(task)
         self.pending_settles = [t for t in self.pending_settles if not t.done()]
 
     async def settle_window(self, w: Window, reason: str, detail: str) -> None:
