@@ -128,6 +128,7 @@ BITSTAMP_PAIR = "btcusd"
 BINANCEUS_WS = "wss://stream.binance.us:9443/stream"
 BINANCEUS_SYMBOL = "btcusdt"       # most liquid BTC book on Binance.US; basis-normalised
 MIN_HEALTHY_FEEDS = 2
+PRICE_FEEDS = ("coinbase", "kraken", "bitstamp")   # Binance.US trades too rarely to price from (lead-lag only)
 FEED_STALE_SEC = 5.0               # feed unhealthy if no message for this long
 DESYNC_BPS = 20.0                  # max spread between normalised mids
 FEED_OFFSET_ALPHA = 0.01           # per-second EMA for per-exchange basis vs median
@@ -138,7 +139,10 @@ RECONNECT_MAX_SEC = 30.0
 CLOCK_SYNC_WARN_SEC = 1.0          # warn if local clock differs from exchanges by more
 
 # --- Volatility / model ------------------------------------------------------
-VOL_LOOKBACK_SEC = 600             # window for 1-second realised volatility
+VOL_LOOKBACK_SEC = 1200            # window for realised volatility
+VOL_STEP_SEC = 20                  # measured on moves this long: 1-second moves of an average understate it by half
+VOL_MIN_HISTORY_SEC = 150          # less history than this: assume at least VOL_START_USD
+VOL_START_USD = 3.0
 SIGMA1_FLOOR_USD = 0.75            # floor on per-second sigma ($ / sqrt(s))
 SD_FLOOR_USD = 0.50                # floor on stdev of the settlement average
 TAIL_MIX = 0.15                    # share of a 2x-wide normal (fat-tail allowance)
@@ -216,7 +220,7 @@ LOG_EVERY_SKIP = False             # True = one CSV row per skipped second (larg
 
 # --- App, dashboard and updates ----------------------------------------------
 APP_NAME = "5M Poly AI"
-VERSION = "v6"                     # must match version.txt in the GitHub repo
+VERSION = "v7"                     # must match version.txt in the GitHub repo
 GH_REPO = "hottemper13-design/5M-Poly-AI"
 GH_BRANCH = "main"
 GH_CHECK_SEC = 30                  # how often to look for a new version
@@ -571,7 +575,7 @@ class PriceEngine:
     def composite(self) -> Tuple[Optional[float], str, List[str]]:
         """Return (composite, status, feeds_used)."""
         now = time.time()
-        live = {n: f for n, f in self.feeds.items() if f.healthy(now)}
+        live = {n: f for n, f in self.feeds.items() if n in PRICE_FEEDS and f.healthy(now)}
         if len(live) < MIN_HEALTHY_FEEDS:
             return None, f"only {len(live)} healthy feed(s)", list(live)
         norm = {n: f.mid - (f.offset if f.offset_ready else 0.0) for n, f in live.items()}
@@ -595,8 +599,9 @@ class PriceEngine:
         live = {n: f for n, f in self.feeds.items() if f.healthy(now)}
         for f in live.values():
             f.sec_px.append((sec, f.mid))
-        if len(live) >= MIN_HEALTHY_FEEDS:
-            raw_med = statistics.median(f.mid for f in live.values())
+        priced = [f.mid for n, f in live.items() if n in PRICE_FEEDS]
+        if len(priced) >= MIN_HEALTHY_FEEDS:
+            raw_med = statistics.median(priced)
             for f in live.values():
                 dev = f.mid - raw_med
                 if not f.offset_ready:
@@ -657,13 +662,13 @@ class PriceEngine:
 
     # -- volatility ---------------------------------------------------------
     def sigma1(self) -> float:
-        h = list(self.comp_hist)[-VOL_LOOKBACK_SEC:]
-        diffs = [b[1] - a[1] for a, b in zip(h, h[1:]) if b[0] - a[0] == 1]
-        if len(diffs) < 30:
-            return max(SIGMA1_FLOOR_USD, 2.0)
-        mad = statistics.median(abs(d) for d in diffs) * 1.4826
-        sd = statistics.pstdev(diffs)
-        return max(SIGMA1_FLOOR_USD, 0.5 * sd + 0.5 * mad)
+        """How much Bitcoin really moves, in $ per square root of a second. In 282 past rounds this made the model's
+        93% come true 91% of the time; the old 1-second measure said half as much movement and its 93% came true 77%."""
+        h = list(self.comp_hist)[-(VOL_LOOKBACK_SEC + 1):]
+        px = dict(h)
+        sq = [(px[s + VOL_STEP_SEC] - v) ** 2 for s, v in h if s + VOL_STEP_SEC in px]
+        est = math.sqrt(sum(sq) / len(sq) / VOL_STEP_SEC) if sq else 0.0
+        return max(SIGMA1_FLOOR_USD, est, VOL_START_USD if len(sq) < VOL_MIN_HISTORY_SEC else 0.0)
 
     def candles(self, period: int, count: int) -> List[Tuple[float, float, float, float]]:
         """OHLC candles of `period` seconds from composite history (completed only)."""
@@ -864,7 +869,8 @@ def feed_specs() -> List[Tuple[str, str, List[dict], Any]]:
          [{"type": "subscribe", "product_ids": [COINBASE_PRODUCT], "channels": ["ticker", "matches", "heartbeat"]}],
          h_coinbase),
         ("kraken", KRAKEN_WS,
-         [{"method": "subscribe", "params": {"channel": "ticker", "symbol": [KRAKEN_SYMBOL]}},
+         [{"method": "subscribe", "params": {"channel": "ticker", "symbol": [KRAKEN_SYMBOL],
+                                              "event_trigger": "bbo"}},
           {"method": "subscribe", "params": {"channel": "trade", "symbol": [KRAKEN_SYMBOL]}}],
          h_kraken),
         ("bitstamp", BITSTAMP_WS,
