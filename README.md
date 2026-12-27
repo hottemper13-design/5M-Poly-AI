@@ -6,7 +6,7 @@ It streams Coinbase, Kraken, Bitstamp and Binance.US, lines the price up with th
 of edge over the ask plus fee held for 4 seconds, a $0.30-$0.82 price, no chop, enough liquidity, and no 3-loss streak.
 
 - **CALL_ONLY** (default): shows calls with entry, model win %, edge, take-profit, stop and hold-or-exit plan.
-- **LIVE_TRADE**: trades like paper. It buys each call at the call price or better (or skips it if that price is gone)
+- **LIVE_TRADE**: trades like paper. It buys each call at the best price there is, up to 3 cents over the call price (or skips it)
   and holds to the end. $1.00 per trade unless the Poly AI app sets another amount; stops for the day at -$10.00.
   Live trading needs live prices, which the Poly AI app sends to this bot, so keep that app open. Without them it
   waits and places nothing.

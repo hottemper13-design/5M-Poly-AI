@@ -30,7 +30,7 @@ What it does every second
      log-odds by momentum, Coinbase taker flow, Binance.US lead-lag and
      Polymarket book imbalance, then applies the calibration map.
   5. Runs every no-trade filter.  Emits CALL UP / CALL DOWN only when all pass
-     and the edge has persisted.  In LIVE_TRADE it buys at the call price
+     and the edge has persisted.  In LIVE_TRADE it buys near the call price
     or better (or not at all) and holds to the end, the same as paper.
   6. Logs windows, skip reasons, calls and settlements to calls_5m.csv.
 
@@ -192,6 +192,8 @@ MAX_RISK_PER_TRADE = 1.00          # dollars at risk (full premium) per trade
 DAILY_LOSS_LIMIT = -10.00          # circuit breaker on realised PnL for the day
 LIVE_COPIES_PAPER = True           # live buys at the call price (or not at all) and holds to the end,
                                    # like paper. False = old maker entry, take-profit and stop
+LIVE_SLIP = 0.03                   # live may pay up to this much above the call price (still the best price there is)
+WARM_EVERY_SEC = 20                # keep the connection to Polymarket open while calls are possible
 # Live prices, sent by the Poly AI app from Polymarket's order-book stream. The plain web address this bot
 # polls otherwise can return a saved copy up to 30 seconds old, so live trading never uses it.
 FEED_MAX_SILENCE_SEC = 2.5         # app stopped sending: prices are no longer live
@@ -213,7 +215,7 @@ LOG_EVERY_SKIP = False             # True = one CSV row per skipped second (larg
 
 # --- App, dashboard and updates ----------------------------------------------
 APP_NAME = "5M Poly AI"
-VERSION = "v4"                     # must match version.txt in the GitHub repo
+VERSION = "v5"                     # must match version.txt in the GitHub repo
 GH_REPO = "hottemper13-design/5M-Poly-AI"
 GH_BRANCH = "main"
 GH_CHECK_SEC = 30                  # how often to look for a new version
@@ -984,6 +986,7 @@ class Position:
     placed_at: float = 0.0
     last_advice: str = ""
     live: bool = False
+    limit: float = 0.0                 # most a live order may pay
 
 
 @dataclass
@@ -1100,10 +1103,35 @@ class Bot:
                 if ans.strip() != "LIVE":
                     raise SystemExit("Aborted.")
         self.client = AsyncPolymarketUS(key_id=key or None, secret_key=secret or None, timeout=8.0)
+        try:                                       # keep connections open: a new one per order costs time
+            import httpx
+            old, self.client._http = self.client._http, httpx.AsyncClient(
+                timeout=8.0, limits=httpx.Limits(max_keepalive_connections=10, keepalive_expiry=60))
+            await old.aclose()
+        except Exception as e:
+            log.info("keep-alive setup skipped: %s", short_err(e))
         out(f"{C_BOLD}{APP_NAME} {VERSION}{C_RESET}  mode={self.mode}  calibration={self.cal.source}  "
               f"log={os.path.basename(CSV_PATH)}  day PnL={self.day_pnl:+.2f}")
         if self.breaker_tripped:
             out(f"{C_RED}Daily loss limit already hit today - calls shown, no orders.{C_RESET}")
+
+    async def warm_loop(self) -> None:
+        """While live and calls are possible, use the order connection now and then so it is open when needed."""
+        while not self.stop.is_set():
+            w = self.win
+            left = w.end - self.eng.now() if w else 0
+            if self.mode == "LIVE_TRADE" and not self.live_off and not self.pm_paused() \
+                    and TAU_MIN < left < TAU_MAX + WARM_EVERY_SEC and w.slug and not w.calls:
+                try:
+                    await self.client.account.balances()
+                except Exception as e:
+                    if is_rate_limit(e):
+                        self.pm_limited("keep-alive")
+                    else:
+                        log.info("keep-alive: %s", short_err(e))
+                await asyncio.sleep(WARM_EVERY_SEC)
+            else:
+                await asyncio.sleep(1)
 
     async def run(self) -> None:
         await self.start()
@@ -1112,6 +1140,7 @@ class Bot:
         tasks += [asyncio.create_task(self.sampler(), name="sampler"),
                   asyncio.create_task(self.oracle_loop(), name="oracle"),
                   asyncio.create_task(self.market_loop(), name="market"),
+                  asyncio.create_task(self.warm_loop(), name="warm"),
                   asyncio.create_task(self.gh_loop(), name="updater")]
         server = await self.start_ui()
         stopper = asyncio.create_task(self.stop.wait(), name="stopper")
@@ -1617,7 +1646,7 @@ class Bot:
                         "pnl": round(sum(r.get("pnl") or 0 for r in done if "not executed" not in r["status"]), 2)},
             "settings": {"MIN_EDGE": MIN_EDGE, "TAU_MAX": TAU_MAX, "TAU_MIN": TAU_MIN, "PRICE_MIN": PRICE_MIN,
                          "PRICE_MAX": PRICE_MAX, "MAX_RISK_PER_TRADE": MAX_RISK_PER_TRADE,
-                         "DAILY_LOSS_LIMIT": DAILY_LOSS_LIMIT, "PERSIST_SECONDS": PERSIST_SECONDS},
+                         "DAILY_LOSS_LIMIT": DAILY_LOSS_LIMIT, "PERSIST_SECONDS": PERSIST_SECONDS, "LIVE_SLIP": LIVE_SLIP},
             "feed": self.feed_book(self.win.slug if self.win else None) is not None, "live_off": self.live_off,
             "live": self.ui, "calls": rec[:25], "events": list(EVENTS)[-80:],
         }
@@ -1753,17 +1782,22 @@ class Bot:
 
     def set_stake(self, req: Dict[str, Any]) -> Dict[str, Any]:
         """Amount per trade and daily loss stop, sent by the Poly AI app so live matches paper."""
-        global MAX_RISK_PER_TRADE, DAILY_LOSS_LIMIT
+        global MAX_RISK_PER_TRADE, DAILY_LOSS_LIMIT, LIVE_SLIP
         stake, loss = to_float(req.get("stake")), to_float(req.get("daily_loss"))
+        slip = LIVE_SLIP if req.get("slip") is None else to_float(req.get("slip"))
+        if slip is None or not 0 <= slip <= 0.0501:
+            return {"ok": False, "msg": "The extra a live order may pay must be 0 to 5 cents."}
         if stake is None or loss is None or not 1 <= stake <= 100_000 or not 1 <= loss <= 1_000_000:
             return {"ok": False, "msg": "Amount or daily loss stop is out of range."}
-        raises = stake > MAX_RISK_PER_TRADE or -loss < DAILY_LOSS_LIMIT
+        raises = stake > MAX_RISK_PER_TRADE or -loss < DAILY_LOSS_LIMIT or slip > LIVE_SLIP + 1e-9
         if self.mode == "LIVE_TRADE" and raises and req.get("confirm") != "LIVE":
             return {"ok": False, "msg": "Live trading is on: raising the amount needs a confirmation."}
         save_setting("MAX_RISK_PER_TRADE", stake)
         save_setting("DAILY_LOSS_LIMIT", -loss)
-        MAX_RISK_PER_TRADE, DAILY_LOSS_LIMIT = stake, -loss
-        out(f"{C_CYAN}Trade amount ${stake:,.2f}, daily loss stop ${loss:,.2f}.{C_RESET}")
+        save_setting("LIVE_SLIP", round(slip, 2))
+        MAX_RISK_PER_TRADE, DAILY_LOSS_LIMIT, LIVE_SLIP = stake, -loss, round(slip, 2)
+        out(f"{C_CYAN}Trade amount ${stake:,.2f}, daily loss stop ${loss:,.2f}, "
+            f"live may pay up to {slip * 100:.0f}c over the call price.{C_RESET}")
         return {"ok": True, "msg": f"5M amount set to ${stake:,.2f} per trade."}
 
     def request_restart(self, why: str) -> None:
@@ -1851,6 +1885,12 @@ class Bot:
         pos = Position(call_id=uuid.uuid4().hex[:10], side=side, entry=entry, p_model=p_side, qty=qty,
                        tp=tp, sl=sl, placed_at=time.time())
         w.calls.append(pos)
+        # real order first, everything else (log, alert) after: the price can move in a fraction of a second
+        go = self.mode == "LIVE_TRADE" and not self.live_off
+        tripped = go and (self.breaker_tripped or self.day_pnl <= DAILY_LOSS_LIMIT)
+        if go and not tripped and qty >= 0.01:
+            pos.live = True
+            await self.place_entry(w, pos, s)
         colour = C_GREEN if side == "UP" else C_RED
         bar = "=" * 72
         ob = (f"asks {', '.join(f'{p:.2f}x{q:.0f}' for p, q in s['asks3']) or '-'} | "
@@ -1885,15 +1925,13 @@ class Bot:
                        detail=json.dumps({"mom": round(m["mom"], 3), "flow": round(m["flow"], 3),
                                           "ll": round(m["ll"], 3), "book": round(m["book_imb"], 3),
                                           "sd": round(m["sd"], 2), "ptb_src": w.ptb_source}))
-        if self.mode == "LIVE_TRADE" and not self.live_off:
-            if self.breaker_tripped or self.day_pnl <= DAILY_LOSS_LIMIT:
+        if go:
+            if tripped:
                 self.breaker_tripped = True
                 out(f"{C_RED}Circuit breaker active (day PnL {self.day_pnl:+.2f}) - not executing.{C_RESET}")
             elif qty < 0.01:
                 out(f"{C_YELLOW}Price too high for ${MAX_RISK_PER_TRADE:.2f} risk - not executing.{C_RESET}")
             else:
-                pos.live = True
-                await self.place_entry(w, pos, s)
                 self._recent_update(pos.call_id, live=pos.live, qty=pos.qty,
                                     status="order working" if pos.live else "order rejected")
 
@@ -1942,18 +1980,24 @@ class Bot:
             log.warning("entry rejected: %s params=%s", e, params)
 
     async def place_entry_now(self, w: Window, pos: Position) -> None:
-        """Buy at the call price or better, right now; whatever can't fill is cancelled (IOC)."""
+        """Buy right now at the best price there is, up to LIVE_SLIP over the call price; whatever can't
+        fill is cancelled (IOC). Sized at that limit, so a trade never costs more than the set amount."""
+        pos.limit = round(min(0.99, pos.entry + LIVE_SLIP), 2)
+        pos.qty = trade_qty(pos.limit)
+        age = time.time() - w.book.ts
         intent = "ORDER_INTENT_BUY_LONG" if pos.side == "UP" else "ORDER_INTENT_BUY_SHORT"
         params = {"marketSlug": w.slug, "intent": intent, "type": "ORDER_TYPE_LIMIT",
-                  "price": self.api_price(pos.side, pos.entry), "quantity": pos.qty,
+                  "price": self.api_price(pos.side, pos.limit), "quantity": pos.qty,
                   "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
                   "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC"}
+        t0 = time.time()
         try:
             resp = await self.client.orders.create(params)
             pos.entry_order_id = (resp or {}).get("id")
             pos.placed_at = time.time()
-            out(f"{C_CYAN}LIVE: buy {pos.side} {pos.qty:g} @ {pos.entry:.2f} or better "
-                f"(order {pos.entry_order_id}){C_RESET}")
+            out(f"{C_CYAN}LIVE: buy {pos.side} {pos.qty:g} @ {pos.limit:.2f} or better, call price {pos.entry:.2f} "
+                f"(order {pos.entry_order_id}, answered in {(pos.placed_at - t0) * 1000:.0f} ms, "
+                f"price was {age * 1000:.0f} ms old){C_RESET}")
             log.info("entry order %s %s", pos.entry_order_id, params)
         except Exception as e:
             pos.live = False
@@ -1965,7 +2009,7 @@ class Bot:
         whichever reading fits a buy that can never cost more than its limit."""
         if raw is None or pos.side == "UP":
             return raw if raw is not None else pos.entry
-        ok = [p for p in (1.0 - raw, raw) if p <= pos.entry + 0.0051]
+        ok = [p for p in (1.0 - raw, raw) if p <= (pos.limit or pos.entry) + 0.0051]
         return min(ok, key=lambda p: pos.entry - p) if ok else pos.entry
 
     async def refresh_order(self, order_id: str) -> Optional[dict]:
