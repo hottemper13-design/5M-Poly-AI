@@ -131,7 +131,8 @@ MIN_HEALTHY_FEEDS = 2
 FEED_STALE_SEC = 5.0               # feed unhealthy if no message for this long
 DESYNC_BPS = 20.0                  # max spread between normalised mids
 FEED_OFFSET_ALPHA = 0.01           # per-second EMA for per-exchange basis vs median
-BASIS_ALPHA = 0.05                 # per-second EMA for composite -> BRTI basis
+BASIS_LOOKBACK_SEC = 60            # the correction to the official price: median over this many seconds
+BASIS_MAX_AGE_SEC = 30.0           # no calls when it hasn't been measured for this long
 RECONNECT_MIN_SEC = 1.0
 RECONNECT_MAX_SEC = 30.0
 CLOCK_SYNC_WARN_SEC = 1.0          # warn if local clock differs from exchanges by more
@@ -215,7 +216,7 @@ LOG_EVERY_SKIP = False             # True = one CSV row per skipped second (larg
 
 # --- App, dashboard and updates ----------------------------------------------
 APP_NAME = "5M Poly AI"
-VERSION = "v5"                     # must match version.txt in the GitHub repo
+VERSION = "v6"                     # must match version.txt in the GitHub repo
 GH_REPO = "hottemper13-design/5M-Poly-AI"
 GH_BRANCH = "main"
 GH_CHECK_SEC = 30                  # how often to look for a new version
@@ -549,6 +550,7 @@ class PriceEngine:
         self.brti_last_sec = 0
         self.brti_last_rx = 0.0
         self.basis_live: Optional[float] = None
+        self.basis_at = 0.0
         self.clock_offsets: Deque[float] = deque(maxlen=300)
         self.clock_offset = 0.0
         self.status = "starting"
@@ -606,15 +608,33 @@ class PriceEngine:
         if comp is None:
             return None
         self.comp_hist.append((sec, comp))
-        # basis vs BRTI on aligned seconds
-        if sec - 2 in self.brti:
-            past = self.comp_at(sec - 2)
-            if past is not None:
-                b = self.brti[sec - 2] - past
-                self.basis_live = b if self.basis_live is None else self.basis_live + BASIS_ALPHA * (
-                    b - self.basis_live)
+        b = self.measure_basis()
+        if b is not None:
+            self.basis_live, self.basis_at = b, now
         self._update_leadlag(sec)
         return comp
+
+    def measure_basis(self) -> Optional[float]:
+        """Official price minus our composite. The official feed is already the average of the last 60 seconds
+        (its print at open-1 IS the price to beat), so it is compared with our own 60-second average ending at the
+        same moment. Comparing it with the price right now would mistake the last minute's move for a correction."""
+        h = list(self.comp_hist)[-(BASIS_LOOKBACK_SEC + 75):]
+        if len(h) < 50 or not self.brti:
+            return None
+        shift = round(self.clock_offset)                       # our seconds are PC time, theirs exchange time
+        px = {s + shift: v for s, v in h}
+        first, last = h[0][0] + shift, h[-1][0] + shift
+        tot, cnt, run, n = {first - 1: 0.0}, {first - 1: 0}, 0.0, 0
+        for s in range(first, last + 1):
+            if s in px:
+                run, n = run + px[s], n + 1
+            tot[s], cnt[s] = run, n
+        diffs = []
+        for s in range(max(first + SETTLE_AVG_SEC - 1, last - BASIS_LOOKBACK_SEC), last + 1):
+            k = cnt[s] - cnt[s - SETTLE_AVG_SEC]
+            if s in self.brti and k >= 50:
+                diffs.append(self.brti[s] - (tot[s] - tot[s - SETTLE_AVG_SEC]) / k)
+        return statistics.median(diffs) if len(diffs) >= 5 else None
 
     def comp_at(self, sec: int) -> Optional[float]:
         for s, v in reversed(self.comp_hist):
@@ -627,14 +647,13 @@ class PriceEngine:
     def oracle_fresh(self) -> bool:
         return (time.time() - self.brti_last_rx) <= ORACLE_STALE_SEC and bool(self.brti)
 
-    def basis(self, open_basis: Optional[float]) -> Tuple[float, str]:
-        if self.basis_live is not None and self.oracle_fresh():
-            return self.basis_live, "brti-live"
-        if open_basis is not None:
-            return open_basis, "ptb-open"
-        if self.basis_live is not None:
-            return self.basis_live, "brti-stale"
-        return 0.0, "none"
+    def basis(self) -> Tuple[float, str]:
+        """The correction from our composite to the official price; "none" (no calls) until it has been measured."""
+        if self.basis_live is None:
+            return 0.0, "none"
+        if time.time() - self.basis_at > BASIS_MAX_AGE_SEC:
+            return self.basis_live, "none"
+        return self.basis_live, "official"
 
     # -- volatility ---------------------------------------------------------
     def sigma1(self) -> float:
@@ -996,8 +1015,6 @@ class Window:
     slug: Optional[str] = None
     ptb: Optional[float] = None
     ptb_source: str = ""
-    open_comp: Optional[float] = None
-    open_basis: Optional[float] = None
     last_meta: float = 0.0
     book: Book = field(default_factory=Book)
     yes_mid_hist: Deque[Tuple[float, float]] = field(default_factory=lambda: deque(maxlen=30))
@@ -1307,8 +1324,8 @@ class Bot:
             w.ptb, w.ptb_source = ptb, "official"
         elif w.ptb_source != "official":
             pend = to_float(deep_find(resp, ("pendingPriceToBeat", "pending_price_to_beat")))
-            if w.start in self.eng.brti:
-                w.ptb, w.ptb_source = self.eng.brti[w.start], "brti@open"
+            if w.start - 1 in self.eng.brti:
+                w.ptb, w.ptb_source = self.eng.brti[w.start - 1], "brti@open"
             elif pend:
                 w.ptb, w.ptb_source = pend, "pending"
         w.last_meta = time.time()
@@ -1400,7 +1417,7 @@ class Bot:
         now_sec = int(now)
         for s in range(w.end - SETTLE_AVG_SEC, w.end):
             if s < now_sec:
-                v = self.eng.brti.get(s, w.settle_samples.get(s))
+                v = w.settle_samples.get(s)          # not the official feed: its prints are averages already
                 vals.append(v if v is not None else spot)
             else:
                 vals.append(spot)
@@ -1438,11 +1455,7 @@ class Bot:
         now = self.eng.now()
         tau = w.end - now
         comp, status, used = self.eng.composite()
-        if comp is not None and w.open_comp is None and now - w.start < 10:
-            w.open_comp = self.eng.comp_at(w.start) or comp
-        if w.open_basis is None and w.ptb_source == "official" and w.open_comp is not None:
-            w.open_basis = w.ptb - w.open_comp
-        basis, basis_src = self.eng.basis(w.open_basis)
+        basis, basis_src = self.eng.basis()
         spot = comp + basis if comp is not None else None
         if spot is not None and tau <= SETTLE_AVG_SEC:
             w.settle_samples.setdefault(int(now), spot)
@@ -1467,6 +1480,8 @@ class Bot:
 
         if comp is None:
             reasons.append(f"feeds: {status}")
+        elif basis_src == "none":
+            reasons.append("feeds: lining up with Polymarket's official price")
         if self.pm_paused():
             reasons.append(f"Polymarket rate limit - paused {self.pm_backoff_until - time.time():.0f}s")
         elif not w.slug:
@@ -2176,10 +2191,11 @@ class Bot:
                 if payout_yes is None and settle_px is None:
                     await asyncio.sleep(10)
         if payout_yes is None and settle_px is None:
-            secs = range(w.end - SETTLE_AVG_SEC, w.end)
-            vals = [self.eng.brti.get(s, w.settle_samples.get(s)) for s in secs]
+            vals = [w.settle_samples.get(s) for s in range(w.end - SETTLE_AVG_SEC, w.end)]
             vals = [v for v in vals if v is not None]
-            if len(vals) >= 45:
+            if w.end - 1 in self.eng.brti:           # the last print of the round is the settlement average
+                settle_px, src = self.eng.brti[w.end - 1], "official feed"
+            elif len(vals) >= 45:
                 settle_px, src = round(sum(vals) / len(vals), 2), "estimated"
         outcome = ""
         if payout_yes is not None:
