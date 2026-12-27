@@ -220,7 +220,7 @@ LOG_EVERY_SKIP = False             # True = one CSV row per skipped second (larg
 
 # --- App, dashboard and updates ----------------------------------------------
 APP_NAME = "5M Poly AI"
-VERSION = "v7"                     # must match version.txt in the GitHub repo
+VERSION = "v8"                     # must match version.txt in the GitHub repo
 GH_REPO = "hottemper13-design/5M-Poly-AI"
 GH_BRANCH = "main"
 GH_CHECK_SEC = 30                  # how often to look for a new version
@@ -1037,6 +1037,255 @@ class Window:
 
 
 # =============================================================================
+# Old rules against new rules, side by side on paper
+# =============================================================================
+# Both rule sets see the same rounds, the same live prices and the same moment. Nothing here places orders.
+COMPARE_TEST = "v4 v7"             # a new name starts a new count
+COMPARE_PATH = os.path.join(BASE_DIR, "compare_5m.jsonl")
+COMPARE_TARGET = 100               # calls each before judging
+COMPARE_STAKE = 10.0               # profit is shown at this much per trade
+OLD_BASIS_ALPHA = 0.05
+OLD_VOL_LOOKBACK_SEC = 600
+
+
+class OldEngine(PriceEngine):
+    """The price, correction and volatility exactly as v4 worked them out, from the same exchange feeds."""
+
+    def __init__(self, src: PriceEngine) -> None:
+        super().__init__()
+        self.src, self.feeds, self.brti = src, src.feeds, src.brti      # shared, so nothing is fetched twice
+        self.off: Dict[str, float] = {}
+
+    def now(self) -> float:
+        return self.src.now()
+
+    def oracle_fresh(self) -> bool:
+        return self.src.oracle_fresh()
+
+    def leadlag_signal(self) -> float:
+        return self.src.leadlag_signal()
+
+    def composite(self) -> Tuple[Optional[float], str, List[str]]:
+        now = time.time()
+        norm = {n: f.mid - self.off.get(n, 0.0) for n, f in self.feeds.items() if f.healthy(now)}
+        if len(norm) < MIN_HEALTHY_FEEDS:
+            return None, "feeds", list(norm)
+        med = statistics.median(norm.values())
+        if (max(norm.values()) - min(norm.values())) / med * 1e4 > DESYNC_BPS:
+            if len(norm) >= 3:
+                worst = max(norm, key=lambda n: abs(norm[n] - med))
+                rest = [v for n, v in norm.items() if n != worst]
+                m2 = statistics.median(rest)
+                if (max(rest) - min(rest)) / m2 * 1e4 <= DESYNC_BPS and len(rest) >= MIN_HEALTHY_FEEDS:
+                    return m2, "ok", [n for n in norm if n != worst]
+            return None, "desynced", list(norm)
+        return med, "ok", list(norm)
+
+    def sample_second(self, sec: int) -> Optional[float]:
+        now = time.time()
+        live = {n: f for n, f in self.feeds.items() if f.healthy(now)}
+        if len(live) >= MIN_HEALTHY_FEEDS:
+            raw = statistics.median(f.mid for f in live.values())
+            for n, f in live.items():
+                dev = f.mid - raw
+                self.off[n] = dev if n not in self.off else self.off[n] + FEED_OFFSET_ALPHA * (dev - self.off[n])
+        comp = self.composite()[0]
+        if comp is None:
+            return None
+        self.comp_hist.append((sec, comp))
+        if sec - 2 in self.brti:
+            past = self.comp_at(sec - 2)
+            if past is not None:
+                b = self.brti[sec - 2] - past
+                self.basis_live = b if self.basis_live is None else self.basis_live + OLD_BASIS_ALPHA * (
+                    b - self.basis_live)
+        return comp
+
+    def old_basis(self, open_basis: Optional[float]) -> float:
+        if self.basis_live is not None and self.oracle_fresh():
+            return self.basis_live
+        if open_basis is not None:
+            return open_basis
+        return self.basis_live if self.basis_live is not None else 0.0
+
+    def sigma1(self) -> float:
+        h = list(self.comp_hist)[-OLD_VOL_LOOKBACK_SEC:]
+        diffs = [b[1] - a[1] for a, b in zip(h, h[1:]) if b[0] - a[0] == 1]
+        if len(diffs) < 30:
+            return max(SIGMA1_FLOOR_USD, 2.0)
+        mad = statistics.median(abs(d) for d in diffs) * 1.4826
+        return max(SIGMA1_FLOOR_USD, 0.5 * statistics.pstdev(diffs) + 0.5 * mad)
+
+
+class Rules:
+    """One rule set following the current round: the same checks, in the same order, as the bot itself."""
+
+    def __init__(self, key: str, eng: PriceEngine):
+        self.key, self.eng, self.start = key, eng, 0
+
+    def new_round(self, w: "Window") -> None:
+        self.start = w.start
+        self.persist = {"UP": 0, "DOWN": 0}
+        self.crosses = self.side_sign = 0
+        self.samples: Dict[int, float] = {}
+        self.open_comp: Optional[float] = None
+        self.open_basis: Optional[float] = None
+
+    def step(self, bot: "Bot", w: "Window", now: float) -> Optional[Dict[str, Any]]:
+        """The call this rule set makes right now, if any."""
+        if self.start != w.start:
+            self.new_round(w)
+        old = isinstance(self.eng, OldEngine)
+        tau, comp = w.end - now, self.eng.composite()[0]
+        if old:
+            if comp is not None and self.open_comp is None and now - w.start < 10:
+                self.open_comp = self.eng.comp_at(w.start) or comp
+            if self.open_basis is None and w.ptb_source == "official" and self.open_comp is not None:
+                self.open_basis = w.ptb - self.open_comp
+            basis, ready = self.eng.old_basis(self.open_basis), True
+        else:
+            basis, src = self.eng.basis()
+            ready = src != "none"
+        if comp is None:
+            return None
+        spot = comp + basis
+        if tau <= SETTLE_AVG_SEC:
+            self.samples.setdefault(int(now), spot)
+        if not w.ptb:
+            return None
+        d = spot - w.ptb
+        sign = 1 if d > CROSS_HYSTERESIS_USD else -1 if d < -CROSS_HYSTERESIS_USD else 0
+        if sign:
+            self.crosses += bool(self.side_sign and sign != self.side_sign)
+            self.side_sign = sign
+        if not w.book.ok:
+            return None
+        m = bot.model(w, now, spot, self.eng, self.samples, old)
+        best, edge = None, -1.0
+        for side in ("UP", "DOWN"):
+            ask = w.book.side(side)["ask"]
+            p = m["p_up"] if side == "UP" else 1.0 - m["p_up"]
+            e = None if ask is None else p - ask - fee_per_contract(ask, TAKER_THETA)
+            self.persist[side] = self.persist[side] + 1 if e is not None and e >= MIN_EDGE else 0
+            if e is not None and e > edge:
+                best, edge = side, e
+        if best is None or not ready or not w.slug or w.ptb_source != "official" or bot.pm_paused() \
+                or w.book.state not in ("", "MARKET_STATE_OPEN"):
+            return None
+        s, atr = w.book.side(best), self.eng.atr_1m()
+        if not (TAU_MIN <= tau <= TAU_MAX and self.persist[best] >= PERSIST_SECONDS
+                and PRICE_MIN <= s["ask"] <= PRICE_MAX and self.crosses < MAX_STRIKE_CROSSES
+                and atr is not None and atr >= ATR_FLOOR_USD and abs(d) >= max(DEADZONE_USD, DEADZONE_SD * m["sd"])
+                and s["ask_depth"] >= MIN_TOP_DEPTH and s["bid"] is not None
+                and s["ask"] - s["bid"] <= MAX_SPREAD + 1e-9):
+            return None
+        return {"side": best, "entry": s["ask"], "p": round(m["p_up"] if best == "UP" else 1 - m["p_up"], 4)}
+
+
+class Compare:
+    """Runs both rule sets, keeps their calls in compare_5m.jsonl and settles them with Polymarket's official prices."""
+
+    def __init__(self, eng: PriceEngine):
+        self.old_eng = OldEngine(eng)
+        self.rules = [Rules("old", self.old_eng), Rules("new", eng)]
+        self.calls: Dict[str, Dict[str, Any]] = {}
+        try:
+            with open(COMPARE_PATH, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                        if r.get("test") == COMPARE_TEST:
+                            self.calls.setdefault(r["id"], {}).update(r)
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        except OSError:
+            pass
+        self.calls = {k: c for k, c in self.calls.items() if c.get("entry") and c.get("end")}
+        self.checking: List[Dict[str, Any]] = []
+
+    @staticmethod
+    def save(row: Dict[str, Any]) -> None:
+        try:
+            with open(COMPARE_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+        except OSError as e:
+            log.warning("compare_5m.jsonl not written: %s", e)
+
+    def step(self, bot: "Bot", w: "Window") -> None:
+        now = self.old_eng.now()
+        for c in list(self.checking):            # would a real order, a second later, still have been filled?
+            if now - c["t"] >= 1.0 or w.start != c["start"]:
+                self.checking.remove(c)
+                ask = w.book.side(c["side"])["ask"] if w.book.ok and w.start == c["start"] else None
+                c["fill"] = ask if ask is not None and ask <= c["entry"] + 0.03 + 1e-9 else None
+                self.save({"test": COMPARE_TEST, "id": c["id"], "fill": c["fill"]})
+        if not bot.feed_seen:                    # only on truly live prices
+            return
+        for r in self.rules:
+            got = r.step(bot, w, now)
+            cid = f"{r.key}-{w.start}"
+            if got and cid not in self.calls:
+                c = {"test": COMPARE_TEST, "id": cid, "rule": r.key, "start": w.start, "end": w.end, "t": round(now, 1),
+                     "tau": round(w.end - now, 1), "ptb": w.ptb, **got}
+                self.calls[cid] = c
+                self.checking.append(c)
+                self.save(c)
+
+    async def settle(self, bot: "Bot") -> None:
+        now = self.old_eng.now()
+        for c in self.calls.values():
+            if "win" in c or now < c["end"] + 15:
+                continue
+            px = bot.eng.brti.get(c["end"] - 1)          # the round's last print is its settlement average
+            if px is None and not bot.pm_paused():
+                resp = await bot.client.get("/v1/asset-prices/history", query={
+                    "assets": [ORACLE_ASSET], "from": c["end"] - 5, "to": c["end"] + 5,
+                    "bucket": "ASSET_PRICE_BUCKET_1S"})
+                for s in (resp or {}).get("series") or []:
+                    for k in s.get("candles") or []:
+                        if int(to_float(k.get("timestamp")) or 0) == c["end"] - 1:
+                            px = to_float(k.get("close"))
+                await asyncio.sleep(0.5)
+            if px is not None:
+                c["win"] = (px >= c["ptb"]) == (c["side"] == "UP")
+                self.save({"test": COMPARE_TEST, "id": c["id"], "win": c["win"], "settle": px})
+
+    async def loop(self, bot: "Bot") -> None:
+        while not bot.stop.is_set():
+            await asyncio.sleep(10)
+            try:
+                await self.settle(bot)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if is_rate_limit(e):
+                    bot.pm_limited("comparison results")
+                else:
+                    log.info("comparison: %s", short_err(e))
+
+    def summary(self) -> Dict[str, Any]:
+        def profit(price: float, win: bool) -> float:
+            cost = price + fee_per_contract(price, REAL_FEE_THETA)
+            return COMPARE_STAKE / cost - COMPARE_STAKE if win else -COMPARE_STAKE
+        out = []
+        for key, name in (("old", "Old rules (v4)"), ("new", "New rules (v7)")):
+            mine = [c for c in self.calls.values() if c.get("rule") == key]
+            done = [c for c in mine if "win" in c]
+            filled = [c for c in done if c.get("fill")]
+            out.append({"key": key, "name": name, "n": len(done), "open": len(mine) - len(done),
+                        "wins": sum(c["win"] for c in done), "losses": sum(not c["win"] for c in done),
+                        "expected": round(sum(c["entry"] for c in done), 1),
+                        "said": round(sum(c["p"] for c in done), 1),
+                        "paper": round(sum(profit(c["entry"], c["win"]) for c in done), 2),
+                        "live": round(sum(profit(c["fill"], c["win"]) for c in filled), 2),
+                        "missed": len(done) - len(filled)})
+        last = sorted(self.calls.values(), key=lambda c: -c["t"])[:12]
+        return {"target": COMPARE_TARGET, "stake": COMPARE_STAKE, "rules": out,
+                "since": min((c["t"] for c in self.calls.values()), default=None),
+                "recent": [{k: c.get(k) for k in ("rule", "t", "side", "entry", "p", "win")} for c in last]}
+
+
+# =============================================================================
 # The bot
 # =============================================================================
 
@@ -1078,6 +1327,7 @@ class Bot:
         self.gh: Dict[str, Any] = {"state": "checking", "remote": None, "ready": None, "err": None,
                                    "checked": 0.0, "sha": None}
         self._restore_day_state()
+        self.compare = Compare(self.eng)
 
     # -- persistence of daily state across restarts ----------------------------
     def _restore_day_state(self) -> None:
@@ -1164,6 +1414,7 @@ class Bot:
                   asyncio.create_task(self.oracle_loop(), name="oracle"),
                   asyncio.create_task(self.market_loop(), name="market"),
                   asyncio.create_task(self.warm_loop(), name="warm"),
+                  asyncio.create_task(self.compare.loop(self), name="compare"),
                   asyncio.create_task(self.gh_loop(), name="updater")]
         server = await self.start_ui()
         stopper = asyncio.create_task(self.stop.wait(), name="stopper")
@@ -1242,6 +1493,10 @@ class Bot:
             await asyncio.sleep(1.0 - (time.time() % 1.0) + 0.005)
             sec = int(time.time())
             self.eng.sample_second(sec)
+            try:
+                self.compare.old_eng.sample_second(sec)
+            except Exception as e:                       # the comparison must never get in the bot's way
+                log.debug("comparison sample: %s", e)
             if abs(self.eng.clock_offset) > CLOCK_SYNC_WARN_SEC and time.time() - last_warn > 600:
                 last_warn = time.time()
                 log.warning("PC clock is %.2fs off exchange time (compensating). Sync Windows time: "
@@ -1414,16 +1669,24 @@ class Bot:
                 raise
             except Exception as e:
                 log.exception("evaluate() error: %s", e)
+            try:
+                self.compare.step(self, w)
+            except Exception as e:
+                log.info("comparison: %s", short_err(e))
             await asyncio.sleep(max(0.05, self.poll_sec - (time.time() - loop_t0)))
 
     # -- model -----------------------------------------------------------------------
-    def settle_distribution(self, w: Window, now: float, spot: float, sigma1: float) -> Tuple[float, float]:
+    def settle_distribution(self, w: Window, now: float, spot: float, sigma1: float,
+                            samples: Optional[Dict[int, float]] = None, old: bool = False) -> Tuple[float, float]:
         """Mean and stdev of the 60-second BRTI average given what is known now."""
         vals, ds = [], []
         now_sec = int(now)
         for s in range(w.end - SETTLE_AVG_SEC, w.end):
             if s < now_sec:
-                v = w.settle_samples.get(s)          # not the official feed: its prints are averages already
+                v = (w.settle_samples if samples is None else samples).get(s)
+                if old:                              # v4 read the official averages here (comparison only)
+                    v = self.eng.brti.get(s, v)
+                # not the official feed: its prints are averages already
                 vals.append(v if v is not None else spot)
             else:
                 vals.append(spot)
@@ -1432,14 +1695,16 @@ class Bot:
         sd = sigma1 * math.sqrt(sum_pairwise_min(ds)) / SETTLE_AVG_SEC if ds else 0.0
         return mean, max(SD_FLOOR_USD, sd)
 
-    def model(self, w: Window, now: float, spot: float) -> Dict[str, Any]:
-        sigma1 = self.eng.sigma1()
-        mean, sd = self.settle_distribution(w, now, spot, sigma1)
+    def model(self, w: Window, now: float, spot: float, eng: Optional[PriceEngine] = None,
+              samples: Optional[Dict[int, float]] = None, old: bool = False) -> Dict[str, Any]:
+        eng = eng or self.eng
+        sigma1 = eng.sigma1()
+        mean, sd = self.settle_distribution(w, now, spot, sigma1, samples, old)
         z = (mean - w.ptb) / sd
         p_dist = tail_cdf(z)
-        mom = self.eng.momentum_z(sigma1)
-        flow = self.eng.taker_flow()
-        ll = self.eng.leadlag_signal()
+        mom = eng.momentum_z(sigma1)
+        flow = eng.taker_flow()
+        ll = eng.leadlag_signal()
         # lead-lag counts fully only while Polymarket has not repriced in that direction
         if ll and len(w.yes_mid_hist) >= 3:
             moved = w.yes_mid_hist[-1][1] - w.yes_mid_hist[-3][1]
@@ -1669,7 +1934,7 @@ class Bot:
                          "PRICE_MAX": PRICE_MAX, "MAX_RISK_PER_TRADE": MAX_RISK_PER_TRADE,
                          "DAILY_LOSS_LIMIT": DAILY_LOSS_LIMIT, "PERSIST_SECONDS": PERSIST_SECONDS, "LIVE_SLIP": LIVE_SLIP},
             "feed": self.feed_book(self.win.slug if self.win else None) is not None, "live_off": self.live_off,
-            "live": self.ui, "calls": rec[:25], "events": list(EVENTS)[-80:],
+            "live": self.ui, "compare": self.compare.summary(), "calls": rec[:25], "events": list(EVENTS)[-80:],
         }
 
     # =========================================================================

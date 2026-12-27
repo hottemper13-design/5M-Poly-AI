@@ -12,3 +12,4 @@ btc5_call_bot_previous.py
 btc5_call_bot_github.py
 btc5_call_bot_github.py.part
 *.exe
+compare_5m.jsonl
