@@ -221,7 +221,7 @@ LOG_EVERY_SKIP = False             # True = one CSV row per skipped second (larg
 
 # --- App, dashboard and updates ----------------------------------------------
 APP_NAME = "5M Poly AI"
-VERSION = "v9"                     # must match version.txt in the GitHub repo
+VERSION = "v10"                     # must match version.txt in the GitHub repo
 GH_REPO = "hottemper13-design/5M-Poly-AI"
 GH_BRANCH = "main"
 GH_CHECK_SEC = 30                  # how often to look for a new version
@@ -2189,7 +2189,8 @@ class Bot:
         w.calls.append(pos)
         # real order first, everything else (log, alert) after: the price can move in a fraction of a second
         go = self.mode == "LIVE_TRADE" and not self.live_off
-        tripped = go and (self.breaker_tripped or self.day_pnl <= DAILY_LOSS_LIMIT)
+        tripped = go and (self.breaker_tripped or self.day_pnl <= DAILY_LOSS_LIMIT
+                          or (self.day_pnl < 0 and self.day_pnl - MAX_RISK_PER_TRADE < DAILY_LOSS_LIMIT - 0.01))
         if go and not tripped and qty >= 0.01:
             pos.live = True
             await self.place_entry(w, pos, s)
