@@ -197,6 +197,7 @@ MAX_RISK_PER_TRADE = 1.00          # dollars at risk (full premium) per trade
 DAILY_LOSS_LIMIT = -10.00          # circuit breaker on realised PnL for the day
 LIVE_COPIES_PAPER = True           # live buys at the call price (or not at all) and holds to the end,
                                    # like paper. False = old maker entry, take-profit and stop
+RULES = "old"                      # "old" = v4's way of working out price and volatility, "new" = v7's (settings_5m.json)
 LIVE_SLIP = 0.03                   # live may pay up to this much above the call price (still the best price there is)
 WARM_EVERY_SEC = 20                # keep the connection to Polymarket open while calls are possible
 # Live prices, sent by the Poly AI app from Polymarket's order-book stream. The plain web address this bot
@@ -220,7 +221,7 @@ LOG_EVERY_SKIP = False             # True = one CSV row per skipped second (larg
 
 # --- App, dashboard and updates ----------------------------------------------
 APP_NAME = "5M Poly AI"
-VERSION = "v8"                     # must match version.txt in the GitHub repo
+VERSION = "v9"                     # must match version.txt in the GitHub repo
 GH_REPO = "hottemper13-design/5M-Poly-AI"
 GH_BRANCH = "main"
 GH_CHECK_SEC = 30                  # how often to look for a new version
@@ -1029,6 +1030,8 @@ class Window:
     persist: Dict[str, int] = field(default_factory=lambda: {"UP": 0, "DOWN": 0})
     calls: List[Position] = field(default_factory=list)
     skips: Counter = field(default_factory=Counter)
+    open_comp: Optional[float] = None      # old rules only
+    open_basis: Optional[float] = None
     settle_samples: Dict[int, float] = field(default_factory=dict)
     last_status: float = 0.0
     closed: bool = False
@@ -1725,8 +1728,17 @@ class Bot:
     async def evaluate(self, w: Window) -> None:
         now = self.eng.now()
         tau = w.end - now
-        comp, status, used = self.eng.composite()
-        basis, basis_src = self.eng.basis()
+        old = RULES == "old"
+        eng = self.compare.old_eng if old else self.eng
+        comp, status, used = eng.composite()
+        if old:
+            if comp is not None and w.open_comp is None and now - w.start < 10:
+                w.open_comp = eng.comp_at(w.start) or comp
+            if w.open_basis is None and w.ptb_source == "official" and w.open_comp is not None:
+                w.open_basis = w.ptb - w.open_comp
+            basis, basis_src = eng.old_basis(w.open_basis), "v4"
+        else:
+            basis, basis_src = eng.basis()
         spot = comp + basis if comp is not None else None
         if spot is not None and tau <= SETTLE_AVG_SEC:
             w.settle_samples.setdefault(int(now), spot)
@@ -1769,7 +1781,7 @@ class Bot:
             reasons.append(f"market {w.book.state}")
 
         if spot is not None and w.ptb is not None:
-            m = self.model(w, now, spot)
+            m = self.model(w, now, spot, eng, w.settle_samples, old)
             if w.book.ok:
                 for side in ("UP", "DOWN"):
                     s = w.book.side(side)
@@ -1802,7 +1814,7 @@ class Bot:
                 reasons.append(f"ask {s['ask']:.2f} outside {PRICE_MIN:.2f}-{PRICE_MAX:.2f}")
             if w.crosses >= MAX_STRIKE_CROSSES:
                 reasons.append(f"chop: {w.crosses} strike crosses")
-            atr = self.eng.atr_1m()
+            atr = eng.atr_1m()
             if atr is None or atr < ATR_FLOOR_USD:
                 reasons.append(f"ATR {atr or 0:.0f} < floor {ATR_FLOOR_USD:.0f}")
             dist = abs(spot - w.ptb)
@@ -1827,6 +1839,10 @@ class Bot:
         else:
             await self.fire_call(w, best_side, side_info[best_side], m, tau, spot)
 
+        if old:                                          # the screen always shows the accurate price
+            c2, b2 = self.eng.composite()[0], self.eng.basis()
+            if c2 is not None and b2[1] != "none":
+                comp, spot, basis, basis_src = c2, c2 + b2[0], b2[0], b2[1]
         self.publish(w, tau, comp, spot, basis, basis_src, status, used, m, side_info, reasons)
         if time.time() - w.last_status >= STATUS_EVERY_SEC:
             w.last_status = time.time()
@@ -1930,7 +1946,7 @@ class Bot:
             "cooldown": self.win is not None and self.win.start < self.cooldown_until_window,
             "session": {"wins": sum(1 for r in done if r["win"]), "losses": sum(1 for r in done if not r["win"]),
                         "pnl": round(sum(r.get("pnl") or 0 for r in done if "not executed" not in r["status"]), 2)},
-            "settings": {"MIN_EDGE": MIN_EDGE, "TAU_MAX": TAU_MAX, "TAU_MIN": TAU_MIN, "PRICE_MIN": PRICE_MIN,
+            "settings": {"RULES": RULES, "MIN_EDGE": MIN_EDGE, "TAU_MAX": TAU_MAX, "TAU_MIN": TAU_MIN, "PRICE_MIN": PRICE_MIN,
                          "PRICE_MAX": PRICE_MAX, "MAX_RISK_PER_TRADE": MAX_RISK_PER_TRADE,
                          "DAILY_LOSS_LIMIT": DAILY_LOSS_LIMIT, "PERSIST_SECONDS": PERSIST_SECONDS, "LIVE_SLIP": LIVE_SLIP},
             "feed": self.feed_book(self.win.slug if self.win else None) is not None, "live_off": self.live_off,
@@ -2352,7 +2368,7 @@ class Bot:
                 pos.sl_hit = True
         # final-minute advice
         if spot is not None and w.ptb and tau <= SETTLE_AVG_SEC and not pos.exited:
-            sigma1 = self.eng.sigma1()
+            sigma1 = (self.compare.old_eng if RULES == "old" else self.eng).sigma1()
             mean, sd = self.settle_distribution(w, self.eng.now(), spot, sigma1)
             z_side = (mean - w.ptb) / sd * (1 if pos.side == "UP" else -1)
             advice = ("HOLD" if z_side >= HOLD_Z else "EXIT" if z_side <= EXIT_Z else "WATCH")
